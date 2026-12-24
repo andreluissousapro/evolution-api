@@ -1,0 +1,118 @@
+diff --git a/node_modules/baileys/lib/Socket/messages-recv.js b/node_modules/baileys/lib/Socket/messages-recv.js
+index f2e2e10..0ef25e5 100644
+--- a/node_modules/baileys/lib/Socket/messages-recv.js
++++ b/node_modules/baileys/lib/Socket/messages-recv.js
+@@ -1166,12 +1166,24 @@ export const makeMessagesRecvSocket = (config) => {
+             return exec(node, false).catch(err => onUnexpectedError(err, identifier));
+         }
+     };
++    // Backport (Baileys #2858/#2883): contacts' stories now arrive as a top-level <status>
++    // stanza. Until it is acked the server withholds every new message and closes the
++    // stream after 50 minutes. Ack only, without an error code: a NACK keeps it pending.
++    const handleStatus = async (node) => {
++        try {
++            await sendMessageAck(node);
++        }
++        catch (error) {
++            onUnexpectedError(error, 'acking status stanza');
++        }
++    };
+     const makeOfflineNodeProcessor = () => {
+         const nodeProcessorMap = new Map([
+             ['message', handleMessage],
+             ['call', handleCall],
+             ['receipt', handleReceipt],
+-            ['notification', handleNotification]
++            ['notification', handleNotification],
++            ['status', handleStatus]
+         ]);
+         const nodes = [];
+         let isProcessing = false;
+@@ -1220,6 +1232,9 @@ export const makeMessagesRecvSocket = (config) => {
+     ws.on('CB:notification', async (node) => {
+         await processNode('notification', node, 'handling notification', handleNotification);
+     });
++    ws.on('CB:status', async (node) => {
++        await processNode('status', node, 'acking status stanza', handleStatus);
++    });
+     ws.on('CB:ack,class:message', (node) => {
+         handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
+     });
+diff --git a/node_modules/baileys/lib/Socket/socket.js b/node_modules/baileys/lib/Socket/socket.js
+index fe1aa7f..3d1b11e 100644
+--- a/node_modules/baileys/lib/Socket/socket.js
++++ b/node_modules/baileys/lib/Socket/socket.js
+@@ -787,13 +787,47 @@ export const makeSocket = (config) => {
+     ws.on('CB:ib,,downgrade_webclient', () => {
+         end(new Boom('Multi-device beta not joined', { statusCode: DisconnectReason.multideviceMismatch }));
+     });
++    // Backport (Baileys 7.3.0): the server sends the offline backlog one batch per request and
++    // holds the rest, live messages included, until asked again. Keep asking until <offline/>.
++    let offlineCatchUpActive = false;
++    let offlineBatchTimer;
++    const stopOfflineCatchUp = () => {
++        offlineCatchUpActive = false;
++        clearTimeout(offlineBatchTimer);
++    };
++    const scheduleOfflineBatch = () => {
++        clearTimeout(offlineBatchTimer);
++        offlineBatchTimer = setTimeout(requestOfflineBatch, 100);
++    };
++    const requestOfflineBatch = async () => {
++        if (closed || !offlineCatchUpActive || !ws.isOpen) {
++            return;
++        }
++        try {
++            await sendNode({
++                tag: 'ib',
++                attrs: {},
++                content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
++            });
++        }
++        catch (error) {
++            logger.warn({ error }, 'failed to request offline batch');
++            scheduleOfflineBatch();
++        }
++    };
++    // asks for the next batch once the current one stops arriving
++    for (const tag of ['message', 'receipt', 'notification', 'call', 'status']) {
++        ws.on(`CB:${tag}`, (node) => {
++            if (offlineCatchUpActive && node.attrs.offline !== undefined) {
++                scheduleOfflineBatch();
++            }
++        });
++    }
+     ws.on('CB:ib,,offline_preview', async (node) => {
+         logger.info('offline preview received', JSON.stringify(node));
+-        await sendNode({
+-            tag: 'ib',
+-            attrs: {},
+-            content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
+-        });
++        stopOfflineCatchUp();
++        offlineCatchUpActive = true;
++        await requestOfflineBatch();
+     });
+     ws.on('CB:ib,,edge_routing', (node) => {
+         const edgeRoutingNode = getBinaryNodeChild(node, 'edge_routing');
+@@ -815,6 +849,7 @@ export const makeSocket = (config) => {
+     });
+     // called when all offline notifs are handled
+     ws.on('CB:ib,,offline', (node) => {
++        stopOfflineCatchUp();
+         const child = getBinaryNodeChild(node, 'offline');
+         const offlineNotifs = +(child?.attrs.count || 0);
+         logger.info(`handled ${offlineNotifs} offline messages/notifications`);
+diff --git a/node_modules/baileys/lib/Utils/messages.js b/node_modules/baileys/lib/Utils/messages.js
+index eff7a53..b3f7b63 100644
+--- a/node_modules/baileys/lib/Utils/messages.js
++++ b/node_modules/baileys/lib/Utils/messages.js
+@@ -132,7 +132,7 @@ export const prepareWAMessageMedia = async (message, options) => {
+     }
+     const requiresDurationComputation = mediaType === 'audio' && typeof uploadData.seconds === 'undefined';
+     const requiresThumbnailComputation = (mediaType === 'image' || mediaType === 'video') && typeof uploadData['jpegThumbnail'] === 'undefined';
+-    const requiresWaveformProcessing = mediaType === 'audio' && uploadData.ptt === true;
++    const requiresWaveformProcessing = mediaType === 'audio' && uploadData.ptt === true && typeof uploadData.waveform === 'undefined';
+     const requiresAudioBackground = options.backgroundColor && mediaType === 'audio' && uploadData.ptt === true;
+     const requiresOriginalForSomeProcessing = requiresDurationComputation || requiresThumbnailComputation;
+     const { mediaKey, encFilePath, originalFilePath, fileEncSha256, fileSha256, fileLength } = await encryptedStream(uploadData.media, options.mediaTypeOverride || mediaType, {
